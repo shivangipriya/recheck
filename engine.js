@@ -503,7 +503,7 @@
     daysBetween: daysBetween, sameValue: sameValue, findValue: findValue,
     labelValue: labelValue, diff: diff, evaluate: evaluate, runQueue: runQueue,
     workPlan: workPlan, requestDraft: requestDraft, callbackNote: callbackNote,
-    recordDecision: recordDecision, ruleStats: ruleStats, riskScore: riskScore,
+    recordDecision: recordDecision, ruleStats: ruleStats, riskScore: riskScore, holdAction: holdAction, askFor: askFor,
     gateModelOutput: gateModelOutput, SEVERITY: SEVERITY
   };
 });
