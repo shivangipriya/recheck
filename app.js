@@ -1,10 +1,19 @@
 /* Recheck - interface. */
 (function () {
-  var D = window.RECHECK_DATA, R = window.Recheck;
-  var CTX = { fields: D.FIELDS, rules: D.RULES, policy: D.POLICY, packets: D.PACKETS };
+  var D = window.RECHECK_DATA, T = window.RecheckTools, C = window.RecheckChecks,
+    G = window.RecheckGate, M = window.RecheckModel, S = window.RECHECK_SCHEMA, V = window.RecheckValidate;
+
   var MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-  var state = { run: null, current: D.PACKETS[0].id, ledger: [], decided: {}, phase: 'idle', revealed: {}, sorted: false };
-  var toastTimer = null;
+  var state = {
+    view: 'queue',
+    filter: 'all',
+    current: D.PACKETS[0].id,
+    results: {},
+    live: {},
+    key: '',
+    model: 'claude-sonnet-4-5',
+    running: false
+  };
 
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
@@ -14,191 +23,126 @@
   function $(s, r) { return (r || document).querySelector(s); }
   function $$(s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); }
   function fmtDate(iso) {
-    if (!iso) return 'Not set';
+    if (!iso) return '—';
     var p = String(iso).split('-');
     if (p.length !== 3) return iso;
     return Number(p[2]) + ' ' + MON[Number(p[1]) - 1] + ' ' + p[0];
   }
-  function money(n, c) { return c + ' ' + Number(n).toLocaleString('en-US'); }
-  function word(d) { return d === 'clear' ? 'Clear' : d === 'request' ? 'Waiting on the vendor' : 'Needs your decision'; }
-  function short(d) { return d === 'clear' ? 'Clear' : d === 'request' ? 'Waiting' : 'Needs you'; }
-  function resultFor(id) {
-    if (!state.run) return null;
-    for (var i = 0; i < state.run.results.length; i++) if (state.run.results[i].packet.id === id) return state.run.results[i];
-    return null;
+  function termLine(t) {
+    var a = fmtDate(t.start), b = fmtDate(t.end);
+    var ya = String(t.start).slice(0, 4), yb = String(t.end).slice(0, 4);
+    if (ya === yb) return a.replace(' ' + ya, '') + ' – ' + b;
+    return a + ' – ' + b;
   }
-  function packetFor(id) { return D.PACKETS.filter(function (p) { return p.id === id; })[0]; }
+  function money(n) { return Number(n).toLocaleString('en-US'); }
+  function word(v) { return v === 'clear' ? 'clear' : v === 'needs_document' ? 'needs a document' : v === 'needs_human' ? 'needs a human' : 'not run'; }
+  function cls(v) { return v === 'clear' ? 'clear' : v === 'needs_document' ? 'document' : 'human'; }
+  function short(v) { return v === 'clear' ? 'clear' : v === 'needs_document' ? 'document' : v === 'needs_human' ? 'human' : 'not run'; }
+  function clip(s, n) {
+    s = String(s);
+    if (s.length <= n) return s;
+    var cut = s.slice(0, n);
+    var sp = cut.lastIndexOf(' ');
+    return (sp > n * 0.6 ? cut.slice(0, sp) : cut).replace(/[,;:.]$/, '') + '…';
+  }
+  function packet(id) { return D.PACKETS.filter(function (p) { return p.id === id; })[0]; }
   function toast(msg) {
     var t = $('#toast');
     t.textContent = msg;
     t.classList.add('on');
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(function () { t.classList.remove('on'); }, 3200);
+    clearTimeout(toast._t);
+    toast._t = setTimeout(function () { t.classList.remove('on'); }, 3400);
+  }
+
+  /* ---------------- run the gate on every packet ---------------- */
+
+  function evaluateAll() {
+    D.PACKETS.forEach(function (p) {
+      if (state.live[p.id]) { state.results[p.id] = state.live[p.id]; return; }
+      var rec = p.model && M.RECORDED[p.id];
+      if (rec) {
+        var out = JSON.parse(JSON.stringify(rec.output));
+        state.results[p.id] = G.gate(p, out, {
+          policy: D.POLICY, packets: D.PACKETS,
+          audit: { mode: 'recorded example', model: 'recorded', prompt_hash: M.promptHash(M.SYSTEM_PROMPT), tool_calls: rec.tool_calls_used, gate: G.GATE_VERSION }
+        });
+      } else {
+        state.results[p.id] = G.baseline(p, D.POLICY, D.PACKETS);
+      }
+    });
   }
 
   /* ---------------- queue ---------------- */
 
-  function counts() {
-    var c = { clear: 0, request: 0, hold: 0 };
-    if (state.run) state.run.results.forEach(function (r) { c[r.decision]++; });
-    return c;
-  }
-
-  function cardHtml(p) {
-    var r = resultFor(p.id);
-    var revealed = r && (state.phase === 'done' || state.revealed[p.id]);
-    var cls = revealed ? r.decision : '';
-    var status = revealed ? '<span class="status ' + r.decision + '">' + short(r.decision) + '</span>'
-      : (state.phase === 'running' ? '<span class="status none">reading</span>' : '<span class="status none">Not run</span>');
-    var why = revealed
-      ? (r.decisive ? r.decisive.title : 'Every required value is backed by a document, nothing is contradicted, nothing expired.')
-      : (state.phase === 'running' ? 'Reading ' + p.documents.length + ' documents and checking each submitted value.' : 'Run the queue to assess this packet.');
-    var foot = revealed
-      ? '<span><b>' + r.documentsRead + '</b> documents</span><span><b>' + r.valuesChecked + '</b> values</span><span><b>' + r.findings.length + '</b> findings</span>'
-      : '<span><b>' + p.documents.length + '</b> documents</span><span>Tier ' + p.tier + '</span><span>Due ' + fmtDate(p.due) + '</span>';
-    return '<article class="card ' + cls + (state.phase === 'running' && !revealed ? ' scanning' : '') + (revealed ? ' landed' : '') + '" data-id="' + p.id + '" tabindex="0" role="button">' +
-      '<div class="top"><div><h2>' + esc(p.vendor) + '</h2>' +
-      '<div class="meta">' + p.id + ' · Tier ' + p.tier + '<br>' + money(p.spend, p.currency) + ' · due ' + fmtDate(p.due) + '</div></div>' + status + '</div>' +
-      '<p class="why">' + esc(why) + '</p>' +
-      '<div class="foot">' + foot + '</div></article>';
-  }
-
-  function queueOrder() {
-    if (!state.sorted || !state.run) return D.PACKETS;
-    var rank = { hold: 0, request: 1, clear: 2 };
-    return state.run.results.slice().sort(function (a, b) {
-      var d = rank[a.decision] - rank[b.decision];
-      return d !== 0 ? d : b.risk - a.risk;
-    }).map(function (r) { return r.packet; });
+  function rows() {
+    var list = D.PACKETS.map(function (p) { return { packet: p, g: state.results[p.id] }; });
+    var rank = { needs_human: 0, needs_document: 1, clear: 2 };
+    list.sort(function (a, b) {
+      var d = rank[a.g.final_verdict] - rank[b.g.final_verdict];
+      return d !== 0 ? d : a.packet.due < b.packet.due ? -1 : 1;
+    });
+    if (state.filter === 'disagreements') list = list.filter(function (x) { return x.g.disagreement; });
+    if (state.filter === 'clear') list = list.filter(function (x) { return x.g.final_verdict === 'clear'; });
+    if (state.filter === 'document') list = list.filter(function (x) { return x.g.final_verdict === 'needs_document'; });
+    if (state.filter === 'human') list = list.filter(function (x) { return x.g.final_verdict === 'needs_human'; });
+    return list;
   }
 
   function renderQueue() {
-    var docs = D.PACKETS.reduce(function (n, p) { return n + p.documents.length; }, 0);
-    var vals = state.run ? state.run.totals.values : 68;
-    var c = counts();
-    var html = '';
+    var all = D.PACKETS.map(function (p) { return state.results[p.id]; });
+    var c = { clear: 0, document: 0, human: 0, dis: 0 };
+    all.forEach(function (g) {
+      if (g.final_verdict === 'clear') c.clear++;
+      if (g.final_verdict === 'needs_document') c.document++;
+      if (g.final_verdict === 'needs_human') c.human++;
+      if (g.disagreement) c.dis++;
+    });
 
-    html += '<div class="pagehead"><div>';
-    html += '<p class="kicker">Q1 2027 renewal cycle</p>';
-    html += '<h1>' + (state.run ? 'The queue, worked.' : D.PACKETS.length + ' packets, ' + docs + ' documents, one reviewer.') + '</h1>';
-    html += '<p class="lede">Recheck compares each vendor\'s new submission with the record you approved last time, looks for every submitted value inside the attached documents, and sorts the queue into what can clear, what needs a document, and what only you can decide.</p>';
-    html += '</div><button class="primary" id="run"' + (state.phase === 'running' ? ' disabled' : '') + '>' + (state.run ? 'Run again' : 'Run the queue') + '</button></div>';
+    var html = '<div class="qhead"><div><p class="kicker">Q1 2027 renewals · review date 12 Jan 2027</p>';
+    html += '<h1>Five packets, and where each one ends.</h1>';
+    html += '<p class="lede">The model reads each packet and proposes a verdict. A gate then re-verifies every quote, re-parses every candidate and re-runs every check on the model\'s final claims. The verdict you see is the higher of the model\'s proposal and the rules floor.</p></div></div>';
 
-    html += '<div class="stats">';
-    if (state.run && state.phase !== 'running') {
-      html += '<div class="stat clear"><span class="n">' + c.clear + '</span><span class="l">Can clear today</span><span class="s">Backed by documents, nothing contradicted.</span></div>';
-      html += '<div class="stat request"><span class="n">' + c.request + '</span><span class="l">Waiting on the vendor</span><span class="s">The ask is written for you below.</span></div>';
-      html += '<div class="stat hold"><span class="n">' + c.hold + '</span><span class="l">Need your decision</span><span class="s">Paperwork cannot settle these.</span></div>';
-    } else {
-      html += '<div class="stat"><span class="n">' + D.PACKETS.length + '</span><span class="l">Packets due</span><span class="s">Tier 1 and 2 suppliers, renewals inside 90 days.</span></div>';
-      html += '<div class="stat"><span class="n">' + docs + '</span><span class="l">Documents attached</span><span class="s">Licences, certificates, bank letters, declarations.</span></div>';
-      html += '<div class="stat"><span class="n">' + vals + '</span><span class="l">Values to check</span><span class="s">Each one searched for, verbatim, in the documents.</span></div>';
-    }
+    html += '<div class="counts">';
+    html += '<div class="count clear"><b>' + c.clear + '</b><span>clear</span></div>';
+    html += '<div class="count document"><b>' + c.document + '</b><span>needs a document</span></div>';
+    html += '<div class="count human"><b>' + c.human + '</b><span>needs a human</span></div>';
+    html += '<div class="count"><b>' + c.dis + '</b><span>disagreements</span></div>';
     html += '</div>';
 
-    if (state.run && state.phase !== 'running') {
-      html += '<div class="plan">';
-      R.workPlan(state.run, D.RULES).forEach(function (p) {
-        html += '<div class="planline ' + p.kind + '"><span class="tag">' + (p.kind === 'clear' ? 'No action' : p.kind === 'request' ? 'Waiting' : 'You') + '</span><p><b>' + esc(p.head) + '</b> ' + esc(p.body) + '</p></div>';
-      });
-      html += '</div>';
-    }
+    html += '<div class="filters">';
+    [['all', 'All'], ['disagreements', 'Disagreements'], ['human', 'Needs a human'], ['document', 'Needs a document'], ['clear', 'Clear']].forEach(function (f) {
+      html += '<button class="tab' + (state.filter === f[0] ? ' on' : '') + '" data-filter="' + f[0] + '">' + f[1] + '</button>';
+    });
+    html += '</div>';
 
-    html += '<div class="cards" id="cards">' + queueOrder().map(cardHtml).join('') + '</div>';
+    html += '<table class="queue"><thead><tr><th>Vendor</th><th>Renewal</th><th>Model proposed</th><th>Rules floor</th><th>Final</th><th>Why</th></tr></thead><tbody>';
+    var list = rows();
+    if (!list.length) html += '<tr><td colspan="6" style="padding:22px 0;color:#6b7480">Nothing in this filter.</td></tr>';
+    list.forEach(function (x) {
+      var p = x.packet, g = x.g;
+      var why = g.status === 'rules_only'
+        ? (g.fields.filter(function (f) { return f.finding !== 'supported'; }).map(function (f) { return f.label + ': ' + f.finding.replace(/_/g, ' '); })[0]
+          || g.packet_checks.filter(function (c2) { return c2.status === 'fail'; }).map(function (c2) { return c2.name; })[0]
+          || 'every value backed')
+        : (g.reasons.filter(function (r) { return r.code !== 'GATE_OVERRIDE'; })[0] || {}).text || 'every value backed';
+      html += '<tr class="row" data-open="' + p.id + '">' +
+        '<td><span class="vendor">' + esc(p.vendor) + '</span><span class="sub">' + p.id + ' · Tier ' + p.tier + ' · ' + esc(p.service) + '</span></td>' +
+        '<td class="sub term"><span>' + fmtDate(p.term.start) + '</span><span>to ' + fmtDate(p.term.end) + '</span></td>' +
+        '<td>' + (g.status === 'rules_only' ? '<span class="vtab quiet">not run</span>' : '<span class="vtab ' + cls(g.model_verdict) + '">' + short(g.model_verdict) + '</span>') + '</td>' +
+        '<td><span class="vtab ' + cls(g.floor) + '">' + short(g.floor) + '</span></td>' +
+        '<td><span class="vtab ' + cls(g.final_verdict) + '">' + short(g.final_verdict) + '</span>' + (g.disagreement ? '<span class="flag">raised by model</span>' : '') + '</td>' +
+        '<td class="sub why">' + esc(clip(why, 104)) + '</td></tr>';
+    });
+    html += '</tbody></table>';
+    html += '<p class="sub" style="margin-top:14px">Rules floor means the verdict the deterministic checks reach on their own. On the two packets with no model run, the floor is the final verdict and the row says so.</p>';
+
     $('#view-queue').innerHTML = html;
-
-    var btn = $('#run');
-    if (btn) btn.addEventListener('click', runAll);
-    $$('#cards .card').forEach(function (c) {
-      c.addEventListener('click', function () { openPacket(c.getAttribute('data-id')); });
-      c.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openPacket(c.getAttribute('data-id')); } });
-    });
+    $$('[data-filter]').forEach(function (b) { b.addEventListener('click', function () { state.filter = b.getAttribute('data-filter'); renderQueue(); }); });
+    $$('[data-open]').forEach(function (r) { r.addEventListener('click', function () { openPacket(r.getAttribute('data-open')); }); });
     $('#n-queue').textContent = String(D.PACKETS.length);
-    $('#n-ledger').textContent = String(state.ledger.length);
   }
 
-  function runAll() {
-    state.run = R.runQueue(D.PACKETS, CTX);
-    state.phase = 'running';
-    state.sorted = false;
-    state.revealed = {};
-    renderQueue();
-    var ids = D.PACKETS.map(function (p) { return p.id; });
-    ids.forEach(function (id, i) {
-      setTimeout(function () {
-        state.revealed[id] = true;
-        var el = $('#cards .card[data-id="' + id + '"]');
-        if (el) {
-          var r = resultFor(id);
-          var wrap = document.createElement('div');
-          wrap.innerHTML = cardHtml(packetFor(id));
-          el.replaceWith(wrap.firstChild);
-          wireCards();
-        }
-      }, 110 * i + 90);
-    });
-    setTimeout(function () {
-      state.phase = 'done';
-      state.sorted = true;
-      state.revealed = {};
-      flipCards();
-    }, 110 * ids.length + 520);
-  }
-
-  function wireCards() {
-    $$('#cards .card').forEach(function (c) {
-      c.onclick = function () { openPacket(c.getAttribute('data-id')); };
-      c.onkeydown = function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openPacket(c.getAttribute('data-id')); } };
-    });
-  }
-
-  function flipCards() {
-    var box = $('#cards');
-    if (!box) { renderQueue(); return; }
-    var first = {};
-    $$('.card', box).forEach(function (c) { first[c.getAttribute('data-id')] = c.getBoundingClientRect(); });
-    var order = queueOrder();
-    box.innerHTML = order.map(cardHtml).join('');
-    $$('.card', box).forEach(function (c) {
-      var a = first[c.getAttribute('data-id')];
-      if (!a) return;
-      var b = c.getBoundingClientRect();
-      var dx = a.left - b.left, dy = a.top - b.top;
-      if (!dx && !dy) return;
-      if (c.animate) c.animate([{ transform: 'translate(' + dx + 'px,' + dy + 'px)' }, { transform: 'none' }], { duration: 520, easing: 'cubic-bezier(.2,.7,.2,1)' });
-    });
-    wireCards();
-    // refresh the header blocks that depend on the run
-    var head = $('.pagehead h1');
-    if (head) head.textContent = 'The queue, worked.';
-    var runBtn = $('#run');
-    if (runBtn) { runBtn.disabled = false; runBtn.textContent = 'Run again'; }
-    renderQueueStatsOnly();
-  }
-
-  function renderQueueStatsOnly() {
-    var c = counts();
-    var stats = $('.stats');
-    if (!stats) return;
-    stats.innerHTML =
-      '<div class="stat clear"><span class="n">' + c.clear + '</span><span class="l">Can clear today</span><span class="s">Backed by documents, nothing contradicted.</span></div>' +
-      '<div class="stat request"><span class="n">' + c.request + '</span><span class="l">Waiting on the vendor</span><span class="s">The ask is written for you.</span></div>' +
-      '<div class="stat hold"><span class="n">' + c.hold + '</span><span class="l">Need your decision</span><span class="s">Paperwork cannot settle these.</span></div>';
-    var plan = $('.plan');
-    if (!plan) {
-      var p = document.createElement('div');
-      p.className = 'plan';
-      var html = '';
-      R.workPlan(state.run, D.RULES).forEach(function (l) {
-        html += '<div class="planline ' + l.kind + '"><span class="tag">' + (l.kind === 'clear' ? 'No action' : l.kind === 'request' ? 'Waiting' : 'You') + '</span><p><b>' + esc(l.head) + '</b> ' + esc(l.body) + '</p></div>';
-      });
-      p.innerHTML = html;
-      var cards = $('#cards');
-      cards.parentNode.insertBefore(p, cards);
-    }
-  }
-
-  /* ---------------- one packet ---------------- */
+  /* ---------------- packet ---------------- */
 
   function openPacket(id) {
     state.current = id;
@@ -206,306 +150,337 @@
     show('packet');
   }
 
-  function nextStep(r) {
-    if (r.decision === 'clear') {
-      return { verb: 'No action needed', head: 'Clear it. Nothing is outstanding.',
-        body: 'Every required value is backed by a document, nothing contradicts the packet, and no certificate sits inside the expiry horizon.' };
-    }
-    if (r.decision === 'request') {
-      var asks = r.findings.filter(function (f) { return f.decision === 'request'; });
-      return { verb: 'Waiting on the vendor', head: 'Send the request, then run this packet again.',
-        body: asks.length + (asks.length === 1 ? ' item is' : ' items are') + ' missing: ' + asks.map(function (f) { return f.title.toLowerCase(); }).join('; ') + '. The draft is in the panel on the right.' };
-    }
-    var first = r.findings.filter(function (f) { return f.decision === 'hold'; })[0];
-    var extra = r.findings.filter(function (f) { return f.decision === 'hold'; }).length - 1;
-    return { verb: 'Only you can decide', head: R.holdAction(first),
-      body: 'Because ' + first.title.charAt(0).toLowerCase() + first.title.slice(1) + (extra > 0 ? ', plus ' + extra + ' other hold' + (extra > 1 ? 's' : '') + ' on this packet' : '') + '. The agent will not clear this on paperwork.' };
+  function quoteBlock(cand) {
+    return '<p class="quote' + (cand.verified ? ' verified' : '') + '">' + esc(cand.span.quote) + '</p>' +
+      '<span class="qsrc">' + cand.span.doc_id + ' page ' + cand.span.page + ', line ' + cand.span.line_start + (cand.span.line_end > cand.span.line_start ? '–' + cand.span.line_end : '') +
+      ' · ' + esc(String(cand.evidence_class).replace(/_/g, ' ')) + (cand.verified ? ' · verified verbatim' : ' · not verified') + '</span>';
+  }
+
+  function ruleRows(checks) {
+    var applicable = checks.filter(function (c) { return c.status !== 'not_applicable'; });
+    var skipped = checks.length - applicable.length;
+    var html = '<table class="rules"><caption>Rules checked</caption><tbody>';
+    applicable.forEach(function (c) {
+      var glyph = c.status === 'pass' ? '<span class="tick">✓</span>' : c.status === 'fail' ? '<span class="cross">✗</span>' : '<span class="na">–</span>';
+      html += '<tr class="applicable ' + (c.status === 'fail' ? 'fail' : '') + '"><td class="name">' + esc(c.name) + '<br><span class="sub">' + esc(c.detail) + '</span></td><td class="res">' + glyph + c.status + '</td></tr>';
+    });
+    if (skipped) html += '<tr><td class="name sub" colspan="2">' + skipped + ' check' + (skipped > 1 ? 's' : '') + ' not applicable to this field</td></tr>';
+    html += '</tbody></table>';
+    return html;
   }
 
   function renderPacket() {
-    var p = packetFor(state.current);
-    var r = resultFor(p.id);
+    var p = packet(state.current), g = state.results[p.id];
+    var rec = p.model && M.RECORDED[p.id];
     var html = '';
 
-    html += '<div class="chips">';
-    D.PACKETS.forEach(function (x) {
-      var rr = resultFor(x.id);
-      html += '<button class="chip' + (x.id === p.id ? ' on' : '') + '" data-pick="' + x.id + '">' + esc(x.short || x.vendor) + '<span class="dot ' + (rr ? rr.decision : 'none') + '"></span></button>';
-    });
-    html += '</div>';
-
-    html += '<div class="pkt-head"><div><h1>' + esc(p.vendor) + '</h1>';
-    html += '<p class="pkt-meta">' + p.id + ' · Tier ' + p.tier + ' · ' + money(p.spend, p.currency) + ' a year · ' + esc(p.service) + '<br>Approved ' + fmtDate(p.lastApproved) + ' · renewal due ' + fmtDate(p.due) + ' · ' + p.documents.length + ' documents attached</p></div>';
-    html += '</div>';
-
-    if (!r) {
-      html += '<div class="todo"><p class="act">Not assessed yet</p><h2>Run the queue to see what this packet needs.</h2><p>The agent reads the approved record, the submission and every attached document, then decides.</p></div>';
-      html += '<button class="primary" id="runhere">Run the queue</button>';
-      $('#view-packet').innerHTML = html;
-      wireChips();
-      $('#runhere').addEventListener('click', function () { state.run = R.runQueue(D.PACKETS, CTX); state.phase = 'done'; state.sorted = true; renderPacket(); });
-      return;
-    }
-
-    var step = nextStep(r);
-
-    html += '<div class="pkt-grid"><div>';
-    html += '<div class="todo ' + r.decision + '"><p class="act">' + esc(step.verb) + '</p><h2>' + esc(step.head) + '</h2><p>' + esc(step.body) + '</p></div>';
-
-    /* decision */
-    var decided = state.decided[p.id];
-    html += '<div class="panel" id="decide"><div class="ph"><h3>Your decision</h3></div><div class="pb">';
-    if (decided) {
-      html += '<p class="recorded">Recorded: <b>' + word(decided.reviewerDecision) + '</b>. ' + (decided.reason ? '“' + esc(decided.reason) + '”' : 'No reason given.') + ' <button class="link" data-redecide="1">Change</button></p>';
-      html += '<p class="note" style="margin:8px 0 0">The ledger is updated and the rule rates have moved.</p>';
-    } else {
-      html += '<div class="dbtns"><button data-d="clear">Clear it <span class="k">no action</span></button><button data-d="request">Ask for documents <span class="k">vendor</span></button><button data-d="hold">Hold it <span class="k">stops here</span></button></div>';
-      html += '<label class="field" style="margin-top:12px"><span>Reason, in your words</span><textarea rows="2" placeholder="e.g. Bank change confirmed by phone with the number on file."></textarea></label>';
-      html += '<button class="primary" id="rec" style="width:100%">Record the decision</button>';
+    /* header */
+    html += '<div class="phead"><div class="left">';
+    html += '<p class="kicker">' + p.id + ' · Tier ' + p.tier + ' · ' + esc(p.service) + '</p>';
+    html += '<h1>' + esc(p.vendor) + '</h1>';
+    html += '<p class="term">Renewal term ' + fmtDate(p.term.start) + ' to ' + fmtDate(p.term.end) + ' · reviewed ' + fmtDate(D.POLICY.review_date) + '</p>';
+    html += '<p class="bigverdict ' + cls(g.final_verdict) + '">' + word(g.final_verdict) + '</p>';
+    html += '<p class="verdictnote">' + (g.overridden ? 'The gate raised this above what the model proposed.' : g.model_raised ? 'The model raised this above what the checks pass.' : 'The model and the rules agree.') + '</p>';
+    html += '</div><div class="seam"></div><div class="right">';
+    html += '<table class="floor"><tbody>';
+    html += '<tr><td class="k">Model proposed</td><td class="v">' + (g.status === 'rules_only' ? 'not run' : word(g.model_verdict)) + '</td></tr>';
+    html += '<tr><td class="k">Rules floor</td><td class="v">' + word(g.floor) + '</td></tr>';
+    html += '<tr class="final"><td class="k">Final, the higher of the two</td><td class="v">' + word(g.final_verdict) + '</td></tr>';
+    html += '</tbody></table>';
+    if (g.handoff) {
+      html += '<div class="handoff"><p>' + esc(g.handoff.question) + '</p><ul>';
+      g.handoff.options.forEach(function (o) {
+        html += '<li' + (o.id === g.handoff.recommended_option_id ? ' class="rec"' : '') + '>' + esc(o.label) + (o.id === g.handoff.recommended_option_id ? ' · recommended' : '') + '</li>';
+      });
+      html += '</ul></div>';
     }
     html += '</div></div>';
 
-    /* findings */
-    html += '<h3>What it found</h3>';
-    if (!r.findings.length) {
-      html += '<p class="empty">Nothing to hold and nothing to ask for. Every required value is backed by a document, nothing contradicts the packet, and no certificate is inside the expiry horizon.</p>';
+    /* model bar */
+    html += '<div class="modelbar">';
+    if (g.status === 'rules_only') {
+      html += '<span><b>No model run.</b> This packet shows the rules floor only: search, quote verification and every applicable check, with no reading to choose between conflicting spans.</span>';
     } else {
-      r.findings.forEach(function (f) {
-        html += '<article class="finding ' + f.decision + '"><p class="fmeta"><span class="rule">' + f.ruleId + '</span><span class="fd">' + (f.decision === 'hold' ? 'Hold' : 'Request') + '</span></p>';
-        html += '<h4>' + esc(f.title) + '</h4><p>' + esc(f.detail) + '</p>';
-        if (f.evidence) html += '<p class="quote" style="margin-top:8px">' + esc(f.evidence.span) + '<span class="src" style="display:block;font:400 10.5px/1.6 var(--mono);color:var(--ink3)">' + esc(f.evidence.doc) + ', line ' + f.evidence.line + '</span></p>';
-        html += '</article>';
-      });
+      html += '<span><b>' + (g.audit.mode || 'model run') + '</b> · ' + (g.audit.tool_calls || g.tool_calls_used || 0) + ' tool calls · prompt ' + esc(g.audit.prompt_hash || M.promptHash(M.SYSTEM_PROMPT)) + ' · ' + G.GATE_VERSION + '</span>';
+      if (rec) html += '<span>Hand-written transcript, not a model run.</span>';
     }
-
-    /* evidence */
-    html += '<h3>Every value against its document</h3><div class="ev">';
-    r.rows.forEach(function (row) {
-      var pill = row.status === 'supported' ? 'supported' : row.status === 'contradicted' ? 'contradicted' : row.status === 'blank' ? 'blank' : 'absent';
-      var label = row.status === 'supported' ? 'Backed' : row.status === 'contradicted' ? 'Contradicted' : row.status === 'blank' ? 'Blank' : 'No document';
-      var ev = '';
-      if (row.status === 'supported') ev = '<span class="quote">' + esc(row.matches[0].span) + '</span><span class="src">' + esc(row.matches[0].doc) + ', line ' + row.matches[0].line + '</span>';
-      else if (row.status === 'contradicted') ev = '<span class="quote">' + esc(row.labelValue.span) + '</span><span class="src">' + esc(row.labelValue.doc) + ', line ' + row.labelValue.line + '</span>';
-      else if (row.status === 'blank') ev = '<span class="src">Left empty in the submission.</span>';
-      else ev = '<span class="src">Searched all ' + p.documents.length + ' documents.</span>';
-      html += '<div class="evrow"><div class="f">' + esc(row.label) + (row.changed ? '<span class="chg">changed</span>' : '') + '</div>' +
-        '<div class="v">' + esc(row.value || 'None') + '</div>' +
-        '<div class="e"><span class="pill ' + pill + '">' + label + '</span>' + ev + '</div></div>';
-    });
+    html += '<span class="sp"></span>';
+    html += '<button class="ghost" id="keybtn">Run the model with a key</button>';
     html += '</div>';
-    html += '</div>'; /* main col */
+    html += '<div id="keybox" hidden style="padding:14px 0;border-bottom:1px solid var(--gutter)">' +
+      '<p class="sub" style="margin-bottom:8px">The key stays in this tab and is never stored. Without one, the packet keeps its example transcript.</p>' +
+      '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">' +
+      '<input id="apikey" type="password" placeholder="Anthropic API key" style="flex:1;min-width:240px;padding:9px 11px;border:1px solid var(--gutter);border-radius:6px;font:400 13px var(--sans);background:#fff">' +
+      '<input id="modelid" value="' + esc(state.model) + '" style="width:210px;padding:9px 11px;border:1px solid var(--gutter);border-radius:6px;font:400 13px var(--sans);background:#fff">' +
+      '<button class="primary" id="runmodel">Run</button></div>' +
+      '<p class="sub" id="runmsg" style="margin-top:8px"></p></div>';
 
-    /* aside */
-    html += '<aside class="col">';
-    html += '<div class="panel"><div class="ph"><h3>The packet</h3></div><div class="pb"><div class="facts">' +
-      '<div><span>Tier</span><strong>' + p.tier + '</strong></div>' +
-      '<div><span>Spend</span><strong>' + money(p.spend, p.currency) + '</strong></div>' +
-      '<div><span>Documents</span><strong>' + p.documents.length + '</strong></div>' +
-      '<div><span>Values checked</span><strong>' + r.valuesChecked + '</strong></div>' +
-      '<div><span>Changed</span><strong>' + r.changed.length + '</strong></div>' +
-      '<div><span>Findings</span><strong>' + r.findings.length + '</strong></div>' +
-      '</div></div></div>';
+    /* fields */
+    g.fields.forEach(function (f) {
+      html += '<div class="fieldrow"><div class="left">';
+      html += '<p class="flabel">' + esc(f.label) + '</p><p class="fdef">' + esc(f.definition) + '</p>';
+      var op = f.operative != null ? f.candidates.filter(function (c) { return c.index === f.operative; })[0] : null;
+      if (!op && f.candidates.length) op = f.candidates[0];
+      if (op) {
+        html += quoteBlock(op);
+        var parsed = op.parse || {};
+        html += '<p class="reading">' + (parsed.value ? esc(String(parsed.value).replace(/\B(?=(\d{3})+(?!\d))/g, ',')) + (parsed.unit ? ' ' + esc(parsed.unit) : '') : 'no reading') +
+          (parsed.qualifiers && parsed.qualifiers.length ? ' · ' + esc(parsed.qualifiers.join(', ').replace(/_/g, ' ')) : '') + '</p>';
+      } else {
+        html += '<p class="quote">No span in the attached documents answers this field.</p>';
+      }
+      html += '<p class="rationale">' + esc(f.rationale || 'No reading was given for this field.') + '</p>';
+      var others = f.candidates.filter(function (c) { return c !== op; });
+      if (others.length) {
+        html += '<ul class="also">';
+        others.forEach(function (c) {
+          html += '<li><b>' + esc(String(c.role).replace(/_/g, ' ')) + '</b> · ' + c.span.doc_id + ' line ' + c.span.line_start + ': “' + esc(c.span.quote) + '”' + (c.rejected_reason ? ' — ' + esc(c.rejected_reason) : '') + '</li>';
+        });
+        html += '</ul>';
+      }
+      html += '</div><div class="seam"></div><div class="right">';
+      html += ruleRows(f.checks);
+      if (f.reasons.length) {
+        html += '<ul class="also" style="margin-top:10px">';
+        f.reasons.forEach(function (r) { html += '<li><b>' + esc(r.code.replace(/_/g, ' ')) + '</b> ' + esc(r.text) + '</li>'; });
+        html += '</ul>';
+      }
+      html += '</div><span class="vtab ' + cls(f.verdict) + '"><i class="vl">Verdict</i>' + word(f.verdict) + '</span></div>';
+    });
 
-    if (r.decision === 'request' && r.draft) {
-      html += '<div class="panel"><div class="ph"><h3>The ask, written for you</h3></div><div class="pb"><pre class="draft" id="draft">' + esc(r.draft) + '</pre><button class="ghost" id="copy" style="width:100%">Copy the draft</button><p class="note" style="margin:9px 0 0">Nothing has been sent.</p></div></div>';
+    /* packet-level checks */
+    var fails = g.packet_checks.filter(function (c) { return c.status === 'fail'; });
+    html += '<h3>Packet checks</h3>';
+    html += '<table class="reg pchecks"><thead><tr><th>Check</th><th>Family</th><th>Status</th><th>Detail</th></tr></thead><tbody>';
+    g.packet_checks.forEach(function (c) {
+      html += '<tr' + (c.status === 'fail' ? ' class="bad"' : '') + '><td class="id">' + esc(c.check_id) + '</td><td>' + esc(c.family) + '</td><td>' + esc(c.status) + '</td><td>' + esc(c.detail) + '</td></tr>';
+    });
+    html += '</tbody></table>';
+
+    /* the rejected reading */
+    var withTwo = g.fields.filter(function (f) { return f.candidates.length > 1 && f.candidates.filter(function (c) { return c.verified; }).length > 1; })[0];
+    if (withTwo) {
+      var pf = p.fields.filter(function (x) { return x.field_id === withTwo.field_id; })[0];
+      var runs = withTwo.candidates.filter(function (c) { return c.verified; }).slice(0, 2).map(function (c) {
+        var rc = C.runChecks(p, pf.field_id, {
+          value: String(c.parse.value), unit: c.parse.unit || '', basis: pf.basis,
+          evidence: { doc_id: c.span.doc_id, page: c.span.page, line_start: c.span.line_start, line_end: c.span.line_end }
+        }, D.POLICY);
+        return { cand: c, rc: rc };
+      });
+      if (runs.length === 2) {
+        html += '<div class="c9"><h4>The reading it rejected, put through the same checks</h4>';
+        html += '<p class="note">Both readings go through the identical checks. The reading the model took fails the value, prior-year and policy checks. The reading it rejected passes four of five and fails only the basis. That is the whole argument for keeping the parser, not the model, in charge of what a quote means.</p>';
+        html += '<div class="c9grid">';
+        runs.forEach(function (r, i) {
+          var applicable = r.rc.results.filter(function (x) { return x.status !== 'not_applicable'; });
+          var pass = applicable.filter(function (x) { return x.status === 'pass'; }).length;
+          var fail = applicable.filter(function (x) { return x.status === 'fail'; }).length;
+          html += '<div class="c9col"><h5>' + (i === 0 ? 'The reading the model took' : 'The reading it rejected') + '</h5>';
+          html += '<p class="q">' + esc(r.cand.span.quote) + '<br><span class="sub">' + r.cand.span.doc_id + ' line ' + r.cand.span.line_start + '</span></p>';
+          html += '<p class="tally ' + (fail > 1 ? 'bad' : 'ok') + '">' + pass + ' pass · ' + fail + ' fail</p>';
+          html += '<table class="rules"><tbody>';
+          applicable.forEach(function (x) {
+            var glyph = x.status === 'pass' ? '<span class="tick">✓</span>' : '<span class="cross">✗</span>';
+            html += '<tr class="' + (x.status === 'fail' ? 'fail' : '') + '"><td class="name">' + esc(x.name) + '</td><td class="res">' + glyph + x.status + '</td></tr>';
+          });
+          html += '</tbody></table></div>';
+        });
+        html += '</div></div>';
+      }
     }
-    if (r.callback) {
-      html += '<div class="panel"><div class="ph"><h3>Before anything moves</h3></div><div class="pb"><pre class="draft">' + esc(r.callback) + '</pre></div></div>';
-    }
-    html += '</aside></div>';
+
+    /* audit */
+    html += '<h3>Audit record</h3><table class="reg"><tbody>';
+    html += '<tr><td class="id">Gate</td><td>' + G.GATE_VERSION + ' · ' + esc(g.status) + '</td></tr>';
+    html += '<tr><td class="id">Prompt hash</td><td>' + esc(g.audit.prompt_hash || M.promptHash(M.SYSTEM_PROMPT)) + '</td></tr>';
+    html += '<tr><td class="id">Model</td><td>' + esc(g.audit.model || (g.status === 'rules_only' ? 'none (rules only)' : 'recorded example')) + '</td></tr>';
+    html += '<tr><td class="id">Tool calls</td><td>' + (g.audit.tool_calls || g.tool_calls_used || 0) + '</td></tr>';
+    html += '<tr><td class="id">Schema</td><td>' + (g.schema_errors && g.schema_errors.length ? 'failed: ' + esc(V.summarise(g.schema_errors, 2)) : 'valid') + '</td></tr>';
+    html += '<tr><td class="id">Sends</td><td>nothing. No tool in this build writes, sends or changes a threshold.</td></tr>';
+    html += '</tbody></table>';
 
     $('#view-packet').innerHTML = html;
-    wireChips();
-    var copy = $('#copy');
-    if (copy) copy.addEventListener('click', function () {
-      var t = $('#draft').textContent;
-      if (navigator.clipboard) navigator.clipboard.writeText(t);
-      copy.textContent = 'Copied';
-    });
-    var re = $('[data-redecide]');
-    if (re) re.addEventListener('click', function () {
-      delete state.decided[p.id];
-      state.ledger = state.ledger.filter(function (x) { return x.packetId !== p.id; });
-      $('#n-ledger').textContent = String(state.ledger.length);
-      renderPacket();
-    });
-    var decide = $('#decide');
-    if (decide && !decided) {
-      var picked = null;
-      $$('.dbtns button', decide).forEach(function (b) {
-        b.addEventListener('click', function () {
-          picked = b.getAttribute('data-d');
-          $$('.dbtns button', decide).forEach(function (x) { x.classList.toggle('on', x === b); });
+    $('#n-packet').textContent = p.id;
+    wireModelBar(p);
+    replay($('#view-packet'));
+  }
+
+  function wireModelBar(p) {
+    var btn = $('#keybtn');
+    if (!btn) return;
+    btn.addEventListener('click', function () { var box = $('#keybox'); box.hidden = !box.hidden; });
+    $('#runmodel').addEventListener('click', async function () {
+      var key = $('#apikey').value.trim();
+      var model = $('#modelid').value.trim();
+      var msg = $('#runmsg');
+      if (!key) { msg.textContent = 'Paste a key first. Without one, the packet keeps its example transcript.'; return; }
+      state.key = key; state.model = model;
+      msg.textContent = 'Running the model on this packet…';
+      $('#runmodel').disabled = true;
+      try {
+        var first = await M.runLive({ packet: p, policy: D.POLICY, apiKey: key, model: model });
+        var errs = V.validate(first.output, S);
+        var output = first.output;
+        var retried = false;
+        if (errs.length) {
+          retried = true;
+          msg.textContent = 'Schema failed once. Retrying with the error…';
+          var second = await M.runLive({ packet: p, policy: D.POLICY, apiKey: key, model: model, schemaError: V.summarise(errs, 3) });
+          output = second.output;
+        }
+        var g = G.gate(p, output, {
+          policy: D.POLICY, packets: D.PACKETS,
+          audit: { mode: 'live run', model: first.model || model, prompt_hash: M.promptHash(M.SYSTEM_PROMPT), tool_calls: first.tool_calls_used + (retried ? 1 : 0), gate: G.GATE_VERSION }
         });
-      });
-      $('#rec').addEventListener('click', function () {
-        if (!picked) { toast('Pick one of the three first.'); return; }
-        var reason = $('textarea', decide).value;
-        state.ledger = state.ledger.filter(function (x) { return x.packetId !== p.id; });
-        var entry = R.recordDecision(state.ledger, r, picked, reason, new Date().toISOString());
-        state.decided[p.id] = entry;
-        var moved = entry.overridden.length
-          ? ' Override recorded for ' + entry.overridden.join(', ') + '.'
-          : ' No rule overridden.';
-        toast('Decision recorded.' + moved + ' Ledger updated.');
+        state.live[p.id] = g;
+        state.results[p.id] = g;
+        msg.textContent = 'Done. ' + (g.overridden ? 'The gate raised the model.' : g.model_raised ? 'The model raised the checks.' : 'Model and rules agree.');
         renderPacket();
-        $('#n-ledger').textContent = String(state.ledger.length);
-      });
-    }
-  }
-
-  function wireChips() {
-    $$('[data-pick]').forEach(function (b) {
-      b.addEventListener('click', function () { state.current = b.getAttribute('data-pick'); renderPacket(); if (location.hash !== '#packet/' + state.current) history.replaceState(null, '', '#packet/' + state.current); });
-    });
-  }
-
-  /* ---------------- ledger ---------------- */
-
-  function renderLedger() {
-    var html = '<div class="pagehead"><div><p class="kicker">Audit record</p><h1>The ledger.</h1><p class="lede">Every decision, what the agent proposed, what you chose, and which rules you overruled. A rule that gets overridden on most packets is a rule with a problem, and the app says so.</p></div></div>';
-    if (!state.ledger.length) {
-      html += '<p class="empty">Nothing recorded yet. Open a packet, run the queue, and record a decision. Two overrides on the same rule is enough to see the tuning proposal appear.</p>';
-    } else {
-      html += '<table><thead><tr><th>Packet</th><th>Vendor</th><th>Agent</th><th>You</th><th>Rules</th><th>Overridden</th><th>Reason</th></tr></thead><tbody>';
-      state.ledger.forEach(function (e) {
-        html += '<tr><td class="mono">' + e.packetId + '</td><td>' + esc(e.vendor) + '</td><td><span class="status ' + e.agentDecision + '">' + short(e.agentDecision) + '</span></td><td><span class="status ' + e.reviewerDecision + '">' + short(e.reviewerDecision) + '</span></td><td class="mono">' + e.rules.join(' ') + '</td><td class="mono">' + (e.overridden.length ? e.overridden.join(' ') : 'none') + '</td><td>' + esc(e.reason || 'No reason given') + '</td></tr>';
-      });
-      html += '</tbody></table>';
-    }
-
-    var stats = R.ruleStats(state.ledger, D.RULES);
-    html += '<h3>Rule by rule</h3><table><thead><tr><th>Rule</th><th>Packets</th><th>Overridden</th><th>Rate</th><th></th></tr></thead><tbody>';
-    stats.forEach(function (s) {
-      html += '<tr><td><span class="mono">' + s.rule.id + '</span> ' + esc(s.rule.name) + '</td><td class="num">' + s.appears + '</td><td class="num">' + s.overridden + '</td><td class="num">' + (s.appears ? Math.round(s.rate * 100) + '%' : 'none') + '</td><td>' + (s.propose ? '<span class="prop">Overridden on ' + s.overridden + ' of ' + s.appears + ' packets. Either the rule is too strict or the policy behind it needs to change. Recheck does not decide that: it puts the packets in front of you.</span>' : '') + '</td></tr>';
-    });
-    html += '</tbody></table>';
-    $('#view-ledger').innerHTML = html;
-  }
-
-  /* ---------------- method ---------------- */
-
-  function renderMethod() {
-    var html = '<div class="pagehead"><div><p class="kicker">How it works</p><h1>How it decides.</h1><p class="lede">An agent, in the sense that matters here: it takes a queue, works each packet in a fixed order, uses the documents as tools, acts on what it finds, and reports what it could not settle. It does not score vendors, guess, or approve anything on its own.</p></div></div>';
-
-    html += '<div class="pkt-grid"><div>';
-    html += '<h3 style="margin-top:0">The loop</h3><ol class="trace">';
-    html += '<li><strong>Plan.</strong> Order the queue by tier, spend and time to renewal. Read the approved record first, because the comparison is the point.</li>';
-    html += '<li><strong>Read.</strong> Parse the submission and every attached document into labelled lines.</li>';
-    html += '<li><strong>Search.</strong> For each submitted value, look for it verbatim in the documents. A value is backed only if the text is there.</li>';
-    html += '<li><strong>Decide.</strong> Apply ten rules, then take the highest severity found: hold beats request beats clear.</li>';
-    html += '<li><strong>Act.</strong> Write the vendor request from the reason codes, or the callback note for whoever has to pick up the phone.</li>';
-    html += '<li><strong>Report.</strong> Record your decision, measure how often you override each rule, and say so when a rule keeps crying wolf.</li>';
-    html += '</ol>';
-    html += '<h3>Why this has to be an agent and not a form</h3>';
-    html += '<p class="lede" style="font-size:14px">A form collects answers. This work is a loop over many documents with a decision at the end of it: something has to read the trade licence, the certificate and the bank letter, notice that the insurance figure in the submission is not the one on the certificate, and then decide that the packet stops there. A dashboard can show you the queue; it cannot work it. And a person doing this by hand at forty packets a month reads the first page and signs.</p>';
-    html += '</div><div>';
-    html += '<h3 style="margin-top:0">What it will not do</h3><ul class="never">';
-    html += '<li>Approve a packet with a hold in it, whatever the paperwork says.</li>';
-    html += '<li>Clear a bank change from a vendor email. A bank-issued letter and a callback are the only route.</li>';
-    html += '<li>Treat a missing document as a pass. Missing is a result, and it is written down.</li>';
-    html += '<li>Send anything. It drafts the request; a person sends it.</li>';
-    html += '<li>Guess a date, an entity name or an identifier. Unparseable text is reported as unreadable.</li>';
-    html += '<li>Learn from its own output. Only your recorded decisions move a rule.</li>';
-    html += '</ul>';
-    html += '<h3>Model output, gated</h3>';
-    html += '<p class="note">Extraction can be done by a language model, but nothing a model says is accepted unless it carries a quote that appears verbatim in the attached documents. The gate checks against the packet open in the Packet tab. The first value has a real quote and passes; the second invents one and is thrown away.</p>';
-    html += '<label class="field"><span>Model output, JSON with a quote per value</span><textarea id="gatein" rows="7">' + esc(gateExample(packetFor(state.current))) + '</textarea></label>';
-    html += '<button class="ghost" id="gate">Run the gate</button><div id="gateout"></div>';
-    html += '</div></div>';
-
-    html += '<h3>The ten rules</h3><table><thead><tr><th>Rule</th><th>What it looks for</th><th>What it does</th><th>Decision</th></tr></thead><tbody>';
-    D.RULES.forEach(function (r) {
-      html += '<tr><td><span class="mono">' + r.id + '</span> ' + esc(r.name) + '</td><td>' + esc(r.looks) + '</td><td>' + esc(r.does) + '</td><td><span class="status ' + r.decision + '">' + short(r.decision) + '</span></td></tr>';
-    });
-    html += '</tbody></table>';
-
-    html += '<h3>Limits, in plain words</h3><ul class="never">';
-    html += '<li>Documents are read as labelled text. A scanned certificate needs OCR before this can read it, and this build does not do OCR.</li>';
-    html += '<li>Labels are matched against an English list. A document written in another language needs its labels added first.</li>';
-    html += '<li>The rules are a starting policy, not a regulatory opinion. They are meant to be edited by the team that owns the risk.</li>';
-    html += '<li>Everything runs in the page: no account, no server, no model call. That is why these packets can be opened by anyone without a data-protection question, and also why there is no shared state between two people yet.</li>';
-    html += '</ul>';
-
-    $('#view-method').innerHTML = html;
-    $('#gate').addEventListener('click', function () {
-      var out = R.gateModelOutput($('#gatein').value, packetFor(state.current).documents);
-      var h = '';
-      if (out.error) h = '<p class="bad">' + esc(out.error) + '</p>';
-      else {
-        h = '<table><thead><tr><th>Value</th><th>Quote</th><th>Gate</th></tr></thead><tbody>';
-        out.items.forEach(function (it) {
-          h += '<tr><td class="mono">' + esc(it.field) + ': ' + esc(it.value) + '</td><td class="mono">' + esc(it.quote) + '</td><td>' + (it.ok ? '<span class="pill supported">accepted</span><span class="src" style="font:400 10.5px/1.6 var(--mono);color:var(--ink3)">' + esc(it.where.doc) + ', line ' + it.where.line + '</span>' : '<span class="pill absent">rejected</span><span class="src" style="font:400 10.5px/1.6 var(--mono);color:var(--ink3)">' + esc(it.reason) + '</span>') + '</td></tr>';
-        });
-        h += '</tbody></table><p class="note" style="margin-top:10px">' + (out.ok ? 'Every value carried a quote that exists in the packet.' : 'A value without a quote that exists in the documents is thrown away, so a model cannot put a number into the record by asserting it.') + '</p>';
+        toast('Live run recorded for ' + p.id + '.');
+      } catch (e) {
+        msg.textContent = 'The run failed: ' + e.message;
+      } finally {
+        $('#runmodel').disabled = false;
       }
-      $('#gateout').innerHTML = h;
     });
   }
 
-  function gateExample(packet) {
-    var field = D.FIELDS.filter(function (f) { return f.key === 'bank_name'; })[0];
-    var value = packet.submission.bank_name;
-    var hit = R.findValue(packet.documents, field, value)[0];
-    return JSON.stringify([
-      { field: 'bank_name', value: value, quote: hit ? hit.span : value },
-      { field: 'insurance_expiry', value: '2029-04-30', quote: 'Public liability expires: 2029-04-30' }
-    ], null, 2);
+  function replay(container) {
+    if (!container) return;
+    if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    var quotes = $$('.quote', container);
+    var rows = $$('.rules tr.applicable', container);
+    if (!quotes.length && !rows.length) return;
+    quotes.forEach(function (q) { q.classList.remove('verified'); });
+    rows.forEach(function (r) { r.classList.add('pending'); });
+    quotes.forEach(function (q, i) { setTimeout(function () { q.classList.add('verified'); }, 220 + i * 260); });
+    rows.forEach(function (r, i) { setTimeout(function () { r.classList.remove('pending'); }, 380 + i * 70); });
   }
 
   /* ---------------- checks ---------------- */
 
   function renderChecks() {
-    var html = '<div class="pagehead"><div><p class="kicker">Test run</p><h1>Checks.</h1><p class="lede">The engine runs against fixed cases in the page. Each one states the outcome the rule is written to give, so a change that breaks one shows up here by name.</p></div><button class="primary" id="runchecks">Run the checks</button></div><div id="checkout"></div>';
-    $('#view-checks').innerHTML = html;
-    $('#runchecks').addEventListener('click', function () {
-      var res = window.RecheckTests.run(D, R);
-      var pass = res.filter(function (x) { return x.ok; }).length;
-      var out = '<p class="checkline"><strong>' + pass + ' of ' + res.length + ' pass</strong>' + (pass === res.length ? '. Every case gives the outcome it was written to give.' : '. The failures are listed below.') + '</p>';
-      out += '<table><thead><tr><th>Case</th><th>Expected</th><th>Got</th></tr></thead><tbody>';
-      res.forEach(function (x) {
-        out += '<tr class="' + (x.ok ? '' : 'badrow') + '"><td>' + esc(x.name) + '</td><td class="mono">' + esc(x.expected) + '</td><td class="mono">' + esc(x.got) + '</td></tr>';
-      });
-      out += '</tbody></table>';
-      $('#checkout').innerHTML = out;
+    var res = window.RecheckTests.run(D, T, C, G, M, S, V);
+    var pass = res.filter(function (x) { return x.ok; }).length;
+    var byCheck = {};
+    res.forEach(function (r) { (byCheck[r.check] = byCheck[r.check] || []).push(r); });
+
+    var html = '<div class="qhead"><div><p class="kicker">Verification</p><h1>' + pass + ' of ' + res.length + ' cases pass.</h1>';
+    html += '<p class="lede">Every check in the registry, every gate rule and every schema rule has at least one case here that states the outcome it is written to give. A case that stops holding shows up by name.</p></div><button class="ghost" id="rerun">Run again</button></div>';
+
+    html += '<h3>The registry</h3><table class="reg"><thead><tr><th>Check</th><th>Family</th><th>What it does</th><th>Cases</th></tr></thead><tbody>';
+    C.CHECKS.forEach(function (c) {
+      var cases = byCheck[c.id] || [];
+      var bad = cases.filter(function (x) { return !x.ok; }).length;
+      html += '<tr' + (bad ? ' class="bad"' : '') + '><td class="id">' + c.id + '</td><td>' + esc(c.family) + '</td><td>' + esc(c.name) + '</td><td>' + cases.length + (bad ? ' · ' + bad + ' failing' : '') + '</td></tr>';
     });
+    ['gate', 'schema', 'coverage'].forEach(function (k) {
+      var cases = byCheck[k] || [];
+      var bad = cases.filter(function (x) { return !x.ok; }).length;
+      html += '<tr' + (bad ? ' class="bad"' : '') + '><td class="id">' + k.toUpperCase() + '</td><td>' + k + '</td><td>' + (k === 'gate' ? 'the gate, the floor and the ratchet' : k === 'schema' ? 'the model output schema' : 'every check is covered by a case') + '</td><td>' + cases.length + '</td></tr>';
+    });
+    html += '</tbody></table>';
+
+    html += '<h3>Every case</h3><table class="reg"><thead><tr><th>Case</th><th>Check</th><th>Expected</th><th>Got</th></tr></thead><tbody>';
+    res.forEach(function (r) {
+      html += '<tr' + (r.ok ? '' : ' class="bad"') + '><td>' + esc(r.name) + '</td><td class="id">' + esc(r.check) + '</td><td>' + esc(r.expected) + '</td><td>' + (r.ok ? '<span class="casepass">' + esc(r.got) + '</span>' : '<span class="casefail">' + esc(r.got) + '</span>') + '</td></tr>';
+    });
+    html += '</tbody></table>';
+
+    $('#view-checks').innerHTML = html;
+    $('#n-checks').textContent = String(res.length);
+    $('#footnote').textContent = res.length + ' verification cases run in the Checks tab.';
+    $('#rerun').addEventListener('click', renderChecks);
+  }
+
+  /* ---------------- method ---------------- */
+
+  function renderMethod() {
+    var html = '<div class="qhead"><div><p class="kicker">How it works</p><h1>The model reads. The rules check.</h1>';
+    html += '<p class="lede">The model reads the documents, chooses between conflicting spans and explains itself. The rules measure, verify and route. The model\'s output is a proposal that the gate can raise and never lower.</p></div></div>';
+
+    html += '<div class="grid2"><div>';
+    html += '<h3>What the model does on every packet</h3><ul class="plain">';
+    html += '<li><b>Plan.</b> Read the packet inventory and field definitions, and decide which documents bear on which field.</li>';
+    html += '<li><b>Locate.</b> Find candidate spans, including spans that disagree with the submission.</li>';
+    html += '<li><b>Read.</b> Pick the span that answers the field as defined, by its basis, period and entity.</li>';
+    html += '<li><b>Choose.</b> When spans conflict, name the operative one and give the basis from a closed list.</li>';
+    html += '<li><b>Propose.</b> Give a verdict per field and per packet, with reason codes.</li>';
+    html += '<li><b>Hand off.</b> For a human, write the one question the reviewer must answer, and the options.</li>';
+    html += '</ul>';
+    html += '<h3>What stays deterministic</h3><ul class="plain">';
+    html += '<li>Text extraction and line numbering. A document, page and line are coordinates.</li>';
+    html += '<li>Quote verification: a character-level match against stored text.</li>';
+    html += '<li>Value parsing, including qualifiers such as each occurrence or aggregate.</li>';
+    html += '<li>Comparison, tolerance and the policy table, with its reference returned.</li>';
+    html += '<li>Certificate period against the renewal term.</li>';
+    html += '<li>The floor verdict, the final verdict, the audit log and every side effect.</li>';
+    html += '</ul>';
+    html += '</div><div>';
+    html += '<h3>Where the handoff is</h3><p class="lede">There are two seams and one function behind both. Inside the loop the rules are an oracle: the model calls tools and gets results it cannot argue with. After the loop the model returns JSON, and <b>gate(packet, output)</b> re-verifies every quote, re-parses every candidate including the rejected ones, re-runs the checks on the final claims, computes the floor and returns the higher of floor and proposal.</p>';
+    html += '<h3>The floor</h3><table class="reg"><thead><tr><th>Floor</th><th>Condition</th></tr></thead><tbody>';
+    html += '<tr><td class="id">clear</td><td>Every field has a verified quote, every applicable check passes, no conflicting candidates.</td></tr>';
+    html += '<tr><td class="id">needs a document</td><td>A value is absent from every document, or the document is missing, expired or unreadable.</td></tr>';
+    html += '<tr><td class="id">needs a human</td><td>Evidence contradicts the submission, a policy minimum fails, two spans with the right basis disagree, a cited quote does not verify, or the parser and the model disagree.</td></tr>';
+    html += '</tbody></table>';
+    html += '<h3>Three ways this goes wrong</h3><ul class="plain">';
+    html += '<li><b>The model picks the line that agrees with the submission.</b> The claim must carry the field\'s basis, and the parser derives each quote\'s qualifiers from its words. On the walkthrough packet that single check is the difference between four passes and a wrong clear.</li>';
+    html += '<li><b>The model cites evidence that is not in the document.</b> Quotable text exists only in read_lines output, and the gate re-verifies every quote. A quote that fails is dropped and the field goes to a human.</li>';
+    html += '<li><b>A document gives the model orders.</b> Documents arrive as untrusted tool results, no tool has a side effect, and the gate runs its own instruction scan. A suspected injection forces needs a human.</li>';
+    html += '</ul>';
+    html += '<h3>What this does not protect against</h3><p class="lede">A defect no check covers and the model fails to notice, such as an exclusion in fine print. The ratchet stops the model lowering a verdict; it cannot make it raise one. The controls are a shadow run against the old pipeline, and a fixed sample of cleared packets reviewed by a person each month.</p>';
+    html += '</div></div>';
+
+    html += '<h3>The seven tools, all read-only</h3><table class="reg"><thead><tr><th>Tool</th><th>What it gives the model</th></tr></thead><tbody>';
+    T.TOOL_DEFS.forEach(function (t) {
+      html += '<tr><td class="id">' + t.name + '</td><td>' + esc(t.description.split('. ')[0]) + '.</td></tr>';
+    });
+    html += '</tbody></table>';
+
+    html += '<h3>The system prompt</h3><pre>' + esc(M.SYSTEM_PROMPT) + '</pre>';
+    html += '<h3>The output schema</h3><p class="sub" style="margin-bottom:8px">Draft 2020-12. The gate validates against it, retries once with the error, and on a second failure routes the packet to a human with GATE_SCHEMA_FAIL.</p>';
+    html += '<pre>' + esc(JSON.stringify(S, null, 1)) + '</pre>';
+
+    $('#view-method').innerHTML = html;
   }
 
   /* ---------------- shell ---------------- */
 
   function show(name) {
-    ['queue', 'packet', 'ledger', 'method', 'checks'].forEach(function (v) {
-      var sec = document.getElementById('view-' + v);
-      if (sec) sec.hidden = (v !== name);
+    state.view = name;
+    ['queue', 'packet', 'checks', 'method'].forEach(function (v) {
+      var el = document.getElementById('view-' + v);
+      if (el) el.hidden = (v !== name);
     });
     $$('nav.nav button').forEach(function (b) { b.classList.toggle('on', b.getAttribute('data-view') === name); });
     if (name === 'queue') renderQueue();
     if (name === 'packet') renderPacket();
-    if (name === 'ledger') renderLedger();
-    if (name === 'method') renderMethod();
     if (name === 'checks') renderChecks();
+    if (name === 'method') renderMethod();
     window.scrollTo(0, 0);
   }
 
-  function go(name) {
-    var hash = name === 'packet' ? '#packet/' + state.current : '#' + name;
-    if (location.hash !== hash) history.replaceState(null, '', hash);
-    show(name);
-  }
-
   $$('nav.nav button').forEach(function (b) {
-    b.addEventListener('click', function () { go(b.getAttribute('data-view')); });
+    b.addEventListener('click', function () {
+      var v = b.getAttribute('data-view');
+      if (v === 'packet' && location.hash !== '#packet/' + state.current) history.replaceState(null, '', '#packet/' + state.current);
+      else if (v !== 'packet' && location.hash !== '#' + v) history.replaceState(null, '', '#' + v);
+      show(v);
+    });
   });
 
   function boot() {
+    evaluateAll();
     var h = (location.hash || '').replace(/^#/, '').split('/');
-    var view = h[0] || 'queue';
-    if (view === 'packet') {
+    if (h[0] === 'packet') {
       if (h[1] && D.PACKETS.some(function (p) { return p.id === h[1]; })) state.current = h[1];
-      if (!state.run) { state.run = R.runQueue(D.PACKETS, CTX); state.phase = 'done'; state.sorted = true; }
+      show('packet');
+    } else if (h[0] && ['queue', 'checks', 'method'].indexOf(h[0]) >= 0) {
+      show(h[0]);
+    } else {
+      show('queue');
     }
-    if (!D.PACKETS.some(function (p) { return p.id === state.current; })) state.current = D.PACKETS[0].id;
-    show(view);
   }
   window.addEventListener('hashchange', boot);
   boot();
