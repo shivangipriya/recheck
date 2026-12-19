@@ -268,10 +268,10 @@
 
     /* budget */
     var many = [];
-    for (var i = 0; i < 30; i++) many.push(callResponse([{ name: 'list_packet', args: {} }]));
+    for (var i = 0; i < 45; i++) many.push(callResponse([{ name: 'list_packet', args: {} }]));
     var budget = 'none';
     try {
-      await M.runLive({ packet: p, policy: D.POLICY, apiKey: 'AIzaTESTKEY0000000000', fetch: transport(many.concat([textResponse(finalOut)])) });
+      await M.runLive({ packet: p, policy: D.POLICY, apiKey: 'AIzaTESTKEY0000000000', fetch: transport(many) });
     } catch (e) { budget = e.message; }
     t('the 40-call budget ends the loop', 'provider', true, /budget/.test(budget));
 

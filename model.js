@@ -264,7 +264,7 @@
     var used = 0;
     var transcript = [];
 
-    for (var turn = 0; turn < 20; turn++) {
+    for (var turn = 0; turn < 40; turn++) {
       var res = await fetch('https://api.anthropic.com/v1/messages', {
         method: 'POST',
         headers: {
@@ -320,7 +320,7 @@
     var contents = [{ role: 'user', parts: [{ text: instruction }] }];
     var used = 0, transcript = [], jsonMode = true, tried = 0;
 
-    for (var turn = 0; turn < 24; turn++) {
+    for (var turn = 0; turn < 40; turn++) {
       var body = {
         systemInstruction: { parts: [{ text: effectivePrompt() }] },
         contents: contents,
