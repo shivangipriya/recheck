@@ -63,7 +63,7 @@
       var r = resultFor(p.id);
       var why = r ? (r.decisive ? r.decisive.title : 'Every value backed, nothing contradicted, nothing expired.') : '';
       html += '<tr class="row" data-id="' + p.id + '">' +
-        '<td class="v"><a href="#" data-open="' + p.id + '">' + esc(p.vendor) + '</a><span class="pid">' + p.id + '</span></td>' +
+        '<td class="v"><a href="#packet/' + p.id + '" data-open="' + p.id + '">' + esc(p.vendor) + '</a><span class="pid">' + p.id + '</span></td>' +
         '<td data-label="Tier">' + p.tier + '</td>' +
         '<td data-label="Spend">' + money(p.spend, p.currency) + '</td>' +
         '<td data-label="Due">' + fmtDate(p.due) + '</td>' +
@@ -108,7 +108,7 @@
     html += '<p class="sub">' + packet.id + ' · Tier ' + packet.tier + ' · ' + money(packet.spend, packet.currency) + ' a year · ' + esc(packet.service) + '</p>';
     html += '<p class="sub">Approved ' + fmtDate(packet.lastApproved) + ' · renewal due ' + fmtDate(packet.due) + ' · ' + packet.documents.length + ' documents attached</p></div>';
     if (r) html += '<div class="verdict ' + r.decision + '"><span class="vlabel">Agent</span><strong>' + word(r.decision) + '</strong><span class="vwhy">' + (r.decisive ? esc(r.decisive.title) : 'nothing outstanding') + '</span></div>';
-    else html += '<div class="verdict none"><span class="vlabel">Agent</span><strong>Not run</strong><span class="vwhy"><a href="#" data-runhere="1">Run the queue</a> to assess this packet.</span></div>';
+    else html += '<div class="verdict none"><span class="vlabel">Agent</span><strong>Not run</strong><span class="vwhy"><a href="#queue" data-runhere="1">Run the queue</a> to assess this packet.</span></div>';
     html += '</div>';
 
     if (!r) { $('#view-packet').innerHTML = html; stackify($('#view-packet')); wireChips(); wireRunHere(); return; }
