@@ -51,6 +51,54 @@
     'At most 40 tool calls per packet. If you run out, return what you have, set proposed_verdict to needs_human, and add reason code BUDGET_EXHAUSTED.'
   ].join('\n');
 
+  function schemaBlock() {
+    var S = (typeof module === 'object' && module.exports) ? require('./schema.js') : globalThis.RECHECK_SCHEMA;
+    return '\n\n# Output schema\nReturn only a JSON object that validates against this JSON Schema (draft 2020-12):\n' + JSON.stringify(S);
+  }
+
+  function effectivePrompt() { return SYSTEM_PROMPT + schemaBlock(); }
+
+  /* Which provider does this key belong to? Anthropic keys are sk-ant-…,
+     Google AI Studio keys are AIza…. Anything else is unknown and the caller
+     has to say which one it is. */
+  function detectProvider(key) {
+    var k = String(key || '').trim();
+    if (!k) return 'none';
+    if (/^sk-ant-/.test(k)) return 'anthropic';
+    if (/^AIza[0-9A-Za-z_\-]{10,}$/.test(k)) return 'gemini';
+    return 'unknown';
+  }
+
+  var DEFAULT_MODELS = { gemini: 'gemini-3.5-flash-lite', anthropic: 'claude-sonnet-4-5' };
+
+  /* Gemini wants OpenAPI-style parameter schemas with upper-case types, and it
+     has no $ref, oneOf or additionalProperties in that position. The seven tool
+     schemas are plain objects, so this is a straight conversion. */
+  function toGeminiSchema(s) {
+    if (!s || typeof s !== 'object') return { type: 'OBJECT' };
+    var out = {};
+    if (s.description) out.description = s.description;
+    if (s.enum) out.enum = s.enum.slice();
+    if (s.type) out.type = String(s.type).toUpperCase();
+    if (s.properties) {
+      out.properties = {};
+      Object.keys(s.properties).forEach(function (k) { out.properties[k] = toGeminiSchema(s.properties[k]); });
+    }
+    if (s.items) out.items = toGeminiSchema(s.items);
+    if (s.required) out.required = s.required.slice();
+    if (s.format && (s.type === 'string')) out.format = s.format;
+    return out;
+  }
+
+  function geminiTools() {
+    var T = (typeof module === 'object' && module.exports) ? require('./tools.js') : globalThis.RecheckTools;
+    return [{
+      functionDeclarations: T.TOOL_DEFS.map(function (t) {
+        return { name: t.name, description: t.description, parameters: toGeminiSchema(t.input_schema) };
+      })
+    }];
+  }
+
   function promptHash(str) {
     var h = 5381;
     for (var i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0;
@@ -208,7 +256,7 @@
     }
   }
 
-  async function runLive(opts) {
+  async function runAnthropic(opts) {
     var T = (typeof module === 'object' && module.exports) ? require('./tools.js') : globalThis.RecheckTools;
     var checks = (typeof module === 'object' && module.exports) ? require('./checks.js') : globalThis.RecheckChecks;
     var C = checks;
@@ -226,23 +274,23 @@
           'anthropic-dangerous-direct-browser-access': 'true'
         },
         body: JSON.stringify({
-          model: opts.model || 'claude-sonnet-4-5',
+          model: opts.model || DEFAULT_MODELS.anthropic,
           max_tokens: 4096,
-          system: SYSTEM_PROMPT,
+          system: effectivePrompt(),
           tools: T.TOOL_DEFS,
           messages: messages
         })
       });
       if (!res.ok) {
         var body = await res.text();
-        throw new Error('API ' + res.status + ': ' + body.slice(0, 300));
+        throw new Error('Anthropic API ' + res.status + ': ' + apiMessage(body));
       }
       var data = await res.json();
       messages.push({ role: 'assistant', content: data.content });
       var toolUses = (data.content || []).filter(function (b) { return b.type === 'tool_use'; });
       if (!toolUses.length) {
         var text = (data.content || []).filter(function (b) { return b.type === 'text'; }).map(function (b) { return b.text; }).join('');
-        return { output: parseJson(text), transcript: transcript, tool_calls_used: used, model: data.model };
+        return { output: parseJson(text), transcript: transcript, tool_calls_used: used, model: data.model, provider: 'anthropic' };
       }
       var results = toolUses.map(function (tu) {
         used++;
@@ -254,6 +302,91 @@
       if (used >= 40) break;
     }
     throw new Error('The model used its tool budget without returning JSON.');
+  }
+
+
+  /* Gemini's function-calling loop. Same contract as the Anthropic one: the same
+     seven declarations, the same 40-call budget, our schema check on the final
+     answer, and the same failure surface. Only the wire format differs. */
+  async function runGemini(opts) {
+    var checks = (typeof module === 'object' && module.exports) ? require('./checks.js') : globalThis.RecheckChecks;
+    var fetchFn = opts.fetch || (typeof fetch !== 'undefined' ? fetch : null);
+    if (!fetchFn) throw new Error('This browser cannot make the call.');
+    var model = opts.model || DEFAULT_MODELS.gemini;
+    var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent';
+    var instruction = opts.schemaError
+      ? 'Your previous answer did not validate against the schema: ' + opts.schemaError + ' Return the corrected object only, and nothing else.'
+      : 'Packet ' + opts.packet.id + '. Read it and return the JSON object described in the schema.';
+    var contents = [{ role: 'user', parts: [{ text: instruction }] }];
+    var used = 0, transcript = [], jsonMode = true, tried = 0;
+
+    for (var turn = 0; turn < 24; turn++) {
+      var body = {
+        systemInstruction: { parts: [{ text: effectivePrompt() }] },
+        contents: contents,
+        tools: geminiTools(),
+        toolConfig: { functionCallingConfig: { mode: 'AUTO' } },
+        generationConfig: { temperature: 0.2, maxOutputTokens: 8192 }
+      };
+      if (jsonMode) body.generationConfig.responseMimeType = 'application/json';
+
+      var res = await fetchFn(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-goog-api-key': opts.apiKey },
+        body: JSON.stringify(body)
+      });
+      if (!res.ok) {
+        var text = await res.text();
+        /* JSON mode and tool calling are not accepted together on every model.
+           Drop JSON mode once and try again before calling it a failure. */
+        if (res.status === 400 && jsonMode && tried < 1 && /responseMimeType|response_mime_type|json/i.test(text)) {
+          jsonMode = false; tried++; turn--; continue;
+        }
+        throw new Error('Gemini API ' + res.status + ': ' + apiMessage(text));
+      }
+      var data = await res.json();
+      var cand = (data.candidates || [])[0];
+      if (!cand) {
+        throw new Error('Gemini returned no candidates' + (data.promptFeedback ? ': ' + JSON.stringify(data.promptFeedback).slice(0, 200) : '.'));
+      }
+      var parts = (cand.content && cand.content.parts) || [];
+      var calls = parts.filter(function (p) { return p.functionCall; });
+      if (!calls.length) {
+        var out = parts.map(function (p) { return p.text || ''; }).join('');
+        if (!String(out).trim()) throw new Error('Gemini returned no text (finish reason: ' + (cand.finishReason || 'unknown') + ').');
+        return { output: parseJson(out), transcript: transcript, tool_calls_used: used, model: data.modelVersion || model, provider: 'gemini' };
+      }
+      contents.push({ role: 'model', parts: parts });
+      var responses = calls.map(function (p) {
+        used++;
+        var name = p.functionCall.name, args = p.functionCall.args || {};
+        var result = runTool(name, args, opts.packet, opts.policy, checks);
+        transcript.push([p.functionCall.id || ('g' + used), name, args, result]);
+        return { functionResponse: { name: name, response: { result: result } } };
+      });
+      contents.push({ role: 'user', parts: responses });
+      if (used >= 40) break;
+    }
+    throw new Error('The model used its tool budget without returning JSON.');
+  }
+
+  async function runLive(opts) {
+    var provider = (opts.provider && opts.provider !== 'auto') ? opts.provider : detectProvider(opts.apiKey);
+    if (provider === 'gemini') return runGemini(opts);
+    if (provider === 'anthropic') return runAnthropic(opts);
+    throw new Error('That does not look like a Google AI Studio key (AIza…) or an Anthropic key (sk-ant-…). If you know which it is, set the provider by hand.');
+  }
+
+  /* Provider errors arrive as JSON with a message inside. Show that sentence,
+     not the whole envelope. */
+  function apiMessage(text) {
+    var s = String(text || '');
+    try {
+      var j = JSON.parse(s);
+      var msg = (j && j.error && (j.error.message || j.error.status)) || (j && j.message) || '';
+      if (msg) return String(msg).slice(0, 200);
+    } catch (e) {}
+    return s.replace(/\s+/g, ' ').slice(0, 200);
   }
 
   function parseJson(text) {
@@ -268,6 +401,8 @@
 
   return {
     SYSTEM_PROMPT: SYSTEM_PROMPT, promptHash: promptHash, RECORDED: RECORDED,
-    runLive: runLive, runTool: runTool, parseJson: parseJson
+    runLive: runLive, runAnthropic: runAnthropic, runGemini: runGemini, runTool: runTool, parseJson: parseJson,
+    detectProvider: detectProvider, geminiTools: geminiTools, toGeminiSchema: toGeminiSchema,
+    effectivePrompt: effectivePrompt, schemaBlock: schemaBlock, DEFAULT_MODELS: DEFAULT_MODELS, apiMessage: apiMessage
   };
 });
